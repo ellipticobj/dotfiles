@@ -1,0 +1,1 @@
+/home/el/.config/themes/inkypinky/hyprland.lua

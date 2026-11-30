@@ -20,9 +20,9 @@ if [[ ! -d "$THEME_SOURCE" ]]; then
 fi
 
 # Some downloaded themes contain their actual pack one directory deeper.
-if [[ ! -f "$THEME_SOURCE/hyprland.conf" ]]; then
+if [[ ! -f "$THEME_SOURCE/hyprland.lua" ]]; then
   for nested_source in "$THEME_SOURCE"/*; do
-    if [[ -f "$nested_source/hyprland.conf" ]]; then
+    if [[ -f "$nested_source/hyprland.lua" ]]; then
       THEME_SOURCE="$nested_source"
       break
     fi
@@ -36,11 +36,13 @@ if [[ -d "$CURRENT" ]]; then
   rm -rf "$CURRENT.bak"
   cp -a "$CURRENT" "$CURRENT.bak"
 fi
+mv "$HOME/.config/hypr/theme.lua" "$HOME/.config/hypr/theme.lua.bak"
 
 # Clear current and copy new theme
 rm -rf "$CURRENT"
 mkdir -p "$CURRENT"
 cp -a "$THEME_SOURCE/"* "$CURRENT/"
+ln -s "$THEME_SOURCE/hyprland.lua" "$HOME/.config/hypr/theme.lua"
 
 # Set theme name
 echo "$THEME_NAME" > "$CURRENT/theme.name"

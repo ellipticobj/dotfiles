@@ -6,4 +6,5 @@
 APP_ID="org.yuri.$(basename "$1")"
 LAUNCH_COMMAND="launch-tui $@"
 
+echo "$APP_ID"
 exec launch-or-focus "$APP_ID" "$LAUNCH_COMMAND"

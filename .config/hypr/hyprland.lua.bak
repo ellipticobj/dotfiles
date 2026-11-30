@@ -1,0 +1,37 @@
+-- https://wiki.hyprland.org/Configuring/
+
+-- hyprlang2lua polyfills — runtime helpers reproducing
+-- hyprlang behaviour the typed Lua API doesn't expose directly.
+
+local function hl_source_glob(pattern)
+	local p = io.popen("ls " .. pattern .. " 2>/dev/null")
+	if not p then
+		return
+	end
+	for f in p:lines() do
+		local chunk, err = loadfile(f)
+		if chunk then
+			chunk()
+		else
+			io.stderr:write("hl_source_glob: " .. tostring(err) .. "\n")
+		end
+	end
+	p:close()
+end
+
+require("bindings.media")
+require("bindings.clipboard")
+require("bindings.tiling")
+require("bindings.utilities")
+require("windows")
+require("theme")
+
+require("monitors")
+require("input")
+require("bindings")
+require("looknfeel")
+require("autostart")
+require("envs")
+
+local home = os.getenv("HOME") or "~"
+hl_source_glob(home .. "/.local/state/toggles/hypr/*.lua")
