@@ -676,7 +676,7 @@
             "enabled": true
         },
         "ExpressionManager": {
-            "enabled": false
+            "enabled": true
         },
         "BetterYouTubeEmbeds": {
             "enabled": true
@@ -692,6 +692,12 @@
         },
         "MutedServersActivityBadge": {
             "enabled": false
+        },
+        "EditUsers": {
+            "enabled": false
+        },
+        "VesktopPatches": {
+            "enabled": true
         }
     },
     "uiElements": {
@@ -708,7 +714,7 @@
         "authenticated": false,
         "url": "https://api.vencord.dev/",
         "settingsSync": false,
-        "settingsSyncVersion": 1795690243915
+        "settingsSyncVersion": 1796090931110
     },
     "windowsMaterial": "none",
     "nativeTitleBar": false,

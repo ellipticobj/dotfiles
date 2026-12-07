@@ -1,529 +1,335 @@
 #!/bin/bash
-# Fresh Arch Linux system setup script
-# Run as root from a fresh Arch install (after base system is installed)
-set -e
+set -euo pipefail
 
-USER_NAME="${1:-el}"
-HOSTNAME="${2:-yuri}"
-
-echo "=== Arch System Setup ==="
-echo "User: $USER_NAME"
-echo "Hostname: $HOSTNAME"
-
-# ============================================================
-# 1. Locale and Keyboard
-# ============================================================
-echo "[1/20] Setting locale and keyboard..."
-
-echo "LANG=en_US.UTF-8" > /etc/locale.conf
-echo "en_US.UTF-8 UTF-8" >> /etc/locale.gen
-locale-gen
-
-cat > /etc/vconsole.conf << EOF
-FONT=default8x16
-KEYMAP=dvorak
-XKBLAYOUT=us
-XKBMODEL=pc105
-XKBVARIANT=dvorak
-XKBOPTIONS=terminate:ctrl_alt_bksp
-EOF
-
-echo "$HOSTNAME" > /etc/hostname
-
-cat > /etc/X11/xorg.conf.d/00-keyboard.conf << EOF
-Section "InputClass"
-        Identifier "system-keyboard"
-        MatchIsKeyboard "on"
-        Option "XkbLayout" "us"
-        Option "XkbModel" "pc105"
-        Option "XkbVariant" "dvorak"
-        Option "XkbOptions" "terminate:ctrl_alt_bksp"
-EndSection
-EOF
-
-# ============================================================
-# 2. Pacman Configuration
-# ============================================================
-echo "[2/20] Configuring pacman..."
-
-cat > /etc/pacman.conf << EOF
-# See the pacman.conf(5) manpage for option and repository directives
-
-[options]
-Color
-ILoveCandy
-VerbosePkgLists
-HoldPkg = pacman glibc
-Architecture = auto
-CheckSpace
-ParallelDownloads = 5
-DownloadUser = alpm
-
-SigLevel = Required DatabaseOptional
-LocalFileSigLevel = Optional
-
-[core]
-Include = /etc/pacman.d/mirrorlist
-
-[extra]
-Include = /etc/pacman.d/mirrorlist
-
-[multilib]
-Include = /etc/pacman.d/mirrorlist
-EOF
-
-cat > /etc/pacman.d/mirrorlist << EOF
-Server = https://stable-mirror.omarchy.org/\$repo/os/\$arch
-EOF
-
-# ============================================================
-# 3. Install Packages
-# ============================================================
-echo "[3/20] Installing packages..."
-
-pacman -Syu --noconfirm
-
-# Install from pkglist
-while IFS= read -r pkg; do
-  [[ -z "$pkg" || "$pkg" =~ ^# ]] && continue
-  pacman -S --needed --noconfirm "$pkg" 2>/dev/null || echo "  [skip] $pkg"
-done < /home/$USER_NAME/dotfiles/pkglist.txt
-
-# Install AUR helper (paru)
-if ! command -v paru &>/dev/null; then
-  echo "  Installing paru..."
-  pacman -S --needed --noconfirm --asdeps git base-devel
-  TMPDIR=$(mktemp -d)
-  git clone https://aur.archlinux.org/paru.git "$TMPDIR/paru"
-  (cd "$TMPDIR/paru" && makepkg -si --noconfirm)
-  rm -rf "$TMPDIR"
+if [[ $EUID -eq 0 ]]; then
+  echo "Do not run this script with sudo or as root; run it as a normal user." >&2
+  echo "Privileged commands are elevated with sudo inside the script." >&2
+  exit 1
 fi
 
-# Install AUR packages
-while IFS= read -r pkg; do
-  [[ -z "$pkg" || "$pkg" =~ ^# ]] && continue
-  paru -S --needed --noconfirm "$pkg" 2>/dev/null || echo "  [skip] $pkg"
-done < /home/$USER_NAME/dotfiles/aurlist.txt
+DOTFILES_REPO="${DOTFILES_REPO:-https://github.com/ellipticobj/dotfiles.git}"
+DOTFILES_DIR="${DOTFILES_DIR:-$HOME/dotfiles}"
 
-# ============================================================
-# 4. Boot Configuration (systemd-boot)
-# ============================================================
-echo "[4/20] Configuring boot..."
+USER_NAME="${1:-${USER_NAME:-$(id -un)}}"
+HOST_NAME="${2:-${HOST_NAME:-${HOSTNAME:-archlinux}}}"
+USER_SHELL="${USER_SHELL:-/bin/bash}"
+USER_GROUPS="${USER_GROUPS:-wheel}"
+USER_EXTRA_GROUPS="${USER_EXTRA_GROUPS:-audio,video,network,storage,power,libvirt,docker}"
+LOCALE="${LOCALE:-en_US.UTF-8}"
+KEYMAP="${KEYMAP:-us}"
+XKB_LAYOUT="${XKB_LAYOUT:-$KEYMAP}"
+XKB_VARIANT="${XKB_VARIANT:-}"
+XKB_OPTIONS="${XKB_OPTIONS:-}"
+KERNEL="${KERNEL:-linux}"
+SESSION="${SESSION:-}"
+THEME="${THEME:-}"
+PKGLIST="${PKGLIST:-$DOTFILES_DIR/pkglist.txt}"
+AURLIST="${AURLIST:-$DOTFILES_DIR/aurlist.txt}"
+AUR_HELPER="${AUR_HELPER:-}"
 
-# Install systemd-boot if not already installed
-bootctl install 2>/dev/null || true
+INSTALL_PACKAGES="${INSTALL_PACKAGES:-1}"
+CONFIGURE_LOCALE="${CONFIGURE_LOCALE:-1}"
+CONFIGURE_BOOT="${CONFIGURE_BOOT:-0}"
+ENABLE_SERVICES="${ENABLE_SERVICES:-1}"
+ENABLE_FIREWALL="${ENABLE_FIREWALL:-0}"
+ENABLE_AUTOLOGIN="${ENABLE_AUTOLOGIN:-0}"
+ENABLE_NVIDIA="${ENABLE_NVIDIA:-0}"
+ENABLE_MAC_KEYBOARD="${ENABLE_MAC_KEYBOARD:-0}"
+ENABLE_USB_AUTOSUSPEND="${ENABLE_USB_AUTOSUSPEND:-0}"
+ENABLE_WIREPLUMBER_SOFT_MIXER="${ENABLE_WIREPLUMBER_SOFT_MIXER:-0}"
+ENABLE_GPG_KEYSERVERS="${ENABLE_GPG_KEYSERVERS:-0}"
+ENABLE_WALKER_HOOK="${ENABLE_WALKER_HOOK:-0}"
+STOW_DOTFILES="${STOW_DOTFILES:-1}"
+ENABLE_SSH_SETUP="${ENABLE_SSH_SETUP:-0}"
 
-# Boot entry
-mkdir -p /boot/loader/entries
-cat > /boot/loader/entries/arch.conf << EOF
-title   Arch Linux (zen)
-linux   /vmlinuz-linux-zen
-initrd  /amd-ucode.img
-initrd  /initramfs-linux-zen.img
-options root=PARTUUID=$(blkid -s PARTUUID -o value /dev/disk/by-partlabel/root 2>/dev/null || echo "ROOT_PARTUUID") rw
-EOF
+log() { printf '\n==> %s\n' "$*"; }
+ok() { printf '    [ok] %s\n' "$*"; }
+skip() { printf '    [skip] %s\n' "$*"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+installed() { pacman -Qi "$1" >/dev/null 2>&1; }
+write_root() { sudo tee "$1" >/dev/null; }
+append_root() { sudo tee -a "$1" >/dev/null; }
+as_user() {
+  if [[ "$USER_NAME" == "$(id -un)" ]]; then
+    "$@"
+  else
+    sudo -u "$USER_NAME" -- "$@"
+  fi
+}
+enable_unit() {
+  if sudo systemctl enable "$1" >/dev/null 2>&1; then ok "$1"; else skip "$1"; fi
+}
 
-# Loader config
-cat > /boot/loader/loader.conf << EOF
-default arch.conf
-timeout 120
-console-mode keep
-EOF
-
-# ============================================================
-# 5. mkinitcpio
-# ============================================================
-echo "[5/20] Configuring mkinitcpio..."
-
-cat > /etc/mkinitcpio.conf << 'EOF'
-MODULES=(nvme nvme_core vmd)
-BINARIES=()
-FILES=()
-HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block filesystems fsck)
-COMPRESSION="zstd"
-COMPRESSION_OPTIONS=("-7")
-EOF
-
-mkinitcpio -P
-
-# ============================================================
-# 6. Module Configuration
-# ============================================================
-echo "[6/20] Configuring kernel modules..."
-
-cat > /etc/modprobe.d/nvidia.conf << EOF
-options nvidia_drm modeset=1
-EOF
-
-cat > /etc/modprobe.d/disable-usb-autosuspend.conf << EOF
-options usbcore autosuspend=-1
-EOF
-
-cat > /etc/modprobe.d/hid_apple.conf << EOF
-options hid_apple fnmode=2
-EOF
-
-# ============================================================
-# 7. Systemd Services
-# ============================================================
-echo "[7/20] Enabling systemd services..."
-
-# System services
-systemctl enable bluetooth.service
-systemctl enable cups.service
-systemctl enable cups-browsed.service
-systemctl enable iwd.service
-systemctl enable power-profiles-daemon.service
-systemctl enable systemd-networkd.service
-systemctl enable systemd-resolved.service
-systemctl enable systemd-timesyncd.service
-systemctl enable ufw.service
-systemctl enable avahi-daemon.service
-
-# User services (will be enabled after user creation)
-# elephant, wireplumber, xdg-user-dirs
-
-# ============================================================
-# 8. SDDM Configuration
-# ============================================================
-echo "[8/20] Configuring SDDM..."
-
-mkdir -p /etc/sddm.conf.d
-cat > /etc/sddm.conf.d/autologin.conf << EOF
-[Autologin]
-User=$USER_NAME
-Session=hyprland
-
-[Theme]
-Current=maldives
-EOF
-
-# Install SDDM theme
-mkdir -p /usr/share/sddm/themes/maldives
-# Copy from system-defaults if available
-if [[ -d /home/$USER_NAME/.local/share/system-defaults/default/sddm/omarchy ]]; then
-  cp -r /home/$USER_NAME/.local/share/system-defaults/default/sddm/omarchy/* /usr/share/sddm/themes/maldives/ 2>/dev/null || true
+if ! have sudo; then
+  echo "ERROR: sudo is required" >&2
+  exit 1
 fi
 
-systemctl enable sddm.service
-
-# ============================================================
-# 9. Plymouth Configuration
-# ============================================================
-echo "[9/20] Configuring Plymouth..."
-
-if [[ -d /home/$USER_NAME/.local/share/system-defaults/default/plymouth ]]; then
-  cp -r /home/$USER_NAME/.local/share/system-defaults/default/plymouth/* /usr/share/plymouth/themes/ 2>/dev/null || true
-  plymouth-set-default-theme -R omarchy 2>/dev/null || true
+log "Preparing dotfiles from $DOTFILES_REPO"
+if ! have git; then
+  log "Installing git"
+  sudo pacman -S --needed --noconfirm git
+fi
+if [[ -d "$DOTFILES_DIR/.git" ]]; then
+  origin="$(git -C "$DOTFILES_DIR" remote get-url origin 2>/dev/null || true)"
+  if [[ "$origin" != "$DOTFILES_REPO" && "$origin" != "${DOTFILES_REPO%.git}" ]]; then
+    echo "ERROR: $DOTFILES_DIR points to '$origin', expected $DOTFILES_REPO" >&2
+    echo "Move that directory or set DOTFILES_DIR to another path." >&2
+    exit 1
+  fi
+  ok "using existing checkout $DOTFILES_DIR"
+elif [[ -e "$DOTFILES_DIR" ]]; then
+  echo "ERROR: $DOTFILES_DIR exists but is not a git checkout" >&2
+  exit 1
+else
+  git clone "$DOTFILES_REPO" "$DOTFILES_DIR"
+  ok "cloned to $DOTFILES_DIR"
 fi
 
-# ============================================================
-# 10. NSSwitch Configuration
-# ============================================================
-echo "[10/20] Configuring nsswitch..."
+log "Preparing user $USER_NAME on $HOST_NAME"
+if ! id -u "$USER_NAME" >/dev/null 2>&1; then
+  sudo useradd -m -G "$USER_GROUPS" -s /bin/bash "$USER_NAME"
+fi
+USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+USER_GROUP="$(id -gn "$USER_NAME")"
+for dir in Documents Downloads Music Pictures Public Videos .config .local/bin .ssh; do
+  sudo install -d -o "$USER_NAME" -g "$USER_GROUP" "$USER_HOME/$dir"
+done
+sudo chmod 700 "$USER_HOME/.ssh"
+if [[ ! -e /etc/sudoers.d/wheel ]]; then
+  printf '%%wheel ALL=(ALL:ALL) ALL\n' | write_root /etc/sudoers.d/wheel
+  sudo chmod 440 /etc/sudoers.d/wheel
+fi
+printf '%s\n' "$HOST_NAME" | write_root /etc/hostname
+if ! grep -qF " $HOST_NAME" /etc/hosts; then
+  printf '127.0.0.1\tlocalhost %s\n::1\tlocalhost %s\n' "$HOST_NAME" "$HOST_NAME" | append_root /etc/hosts
+fi
 
-cat > /etc/nsswitch.conf << EOF
-# Name Service Switch configuration file.
+if (( CONFIGURE_LOCALE )); then
+  log "Configuring locale and keyboard"
+  if grep -qF "#$LOCALE UTF-8" /etc/locale.gen; then
+    sudo sed -i "s|^#$LOCALE UTF-8|$LOCALE UTF-8|" /etc/locale.gen
+  elif ! grep -qF "$LOCALE UTF-8" /etc/locale.gen; then
+    printf '%s UTF-8\n' "$LOCALE" | append_root /etc/locale.gen
+  fi
+  sudo locale-gen
+  printf 'LANG=%s\n' "$LOCALE" | write_root /etc/locale.conf
+  printf 'KEYMAP=%s\n' "$KEYMAP" | write_root /etc/vconsole.conf
+  if [[ -n "$XKB_LAYOUT" ]]; then
+    sudo install -d /etc/X11/xorg.conf.d
+    {
+      printf 'Section "InputClass"\n'
+      printf '  Identifier "system-keyboard"\n'
+      printf '  MatchIsKeyboard "on"\n'
+      printf '  Option "XkbLayout" "%s"\n' "$XKB_LAYOUT"
+      if [[ -n "$XKB_VARIANT" ]]; then printf '  Option "XkbVariant" "%s"\n' "$XKB_VARIANT"; fi
+      if [[ -n "$XKB_OPTIONS" ]]; then printf '  Option "XkbOptions" "%s"\n' "$XKB_OPTIONS"; fi
+      printf 'EndSection\n'
+    } | write_root /etc/X11/xorg.conf.d/00-keyboard.conf
+  fi
+fi
 
-passwd: files systemd
-group: files [SUCCESS=merge] systemd
-shadow: files systemd
-gshadow: files systemd
+ensure_aur_helper() {
+  if [[ -n "$AUR_HELPER" ]]; then return; fi
+  if have paru; then
+    AUR_HELPER=paru
+  elif have yay; then
+    AUR_HELPER=yay
+  else
+    log "Installing paru"
+    sudo pacman -S --needed --noconfirm git base-devel
+    build_dir="$(mktemp -d)"
+    git clone --depth 1 https://aur.archlinux.org/paru.git "$build_dir/paru"
+    sudo chown -R "$USER_NAME:$(id -gn "$USER_NAME")" "$build_dir"
+    ( cd "$build_dir/paru" && as_user makepkg -s --noconfirm )
+    sudo pacman -U --noconfirm "$build_dir"/paru/paru-*.pkg.tar.*
+    rm -rf "$build_dir"
+    AUR_HELPER=paru
+  fi
+}
 
-publickey: files
+if (( INSTALL_PACKAGES )); then
+  log "Installing packages"
+  sudo pacman -Syu --noconfirm
+  if [[ -f "$PKGLIST" ]]; then
+    while IFS= read -r pkg || [[ -n "$pkg" ]]; do
+      [[ -z "$pkg" || "$pkg" == \#* ]] && continue
+      if sudo pacman -S --needed --noconfirm "$pkg" >/dev/null 2>&1; then ok "$pkg"; else skip "$pkg"; fi
+    done < "$PKGLIST"
+  else
+    skip "package list $PKGLIST"
+  fi
+  if [[ -f "$AURLIST" ]] && grep -qvE '^[[:space:]]*(#|$)' "$AURLIST"; then
+    ensure_aur_helper
+    log "Installing AUR packages with $AUR_HELPER"
+    while IFS= read -r pkg || [[ -n "$pkg" ]]; do
+      [[ -z "$pkg" || "$pkg" == \#* ]] && continue
+      if as_user "$AUR_HELPER" -S --needed --noconfirm "$pkg" >/dev/null 2>&1; then ok "$pkg"; else skip "$pkg"; fi
+    done < "$AURLIST"
+  else
+    skip "AUR package list $AURLIST"
+  fi
+fi
 
-hosts: mymachines mdns_minimal [NOTFOUND=return] resolve files myhostname dns
-networks: files
+log "Finalizing user account"
+IFS=',' read -ra extra_groups <<< "$USER_EXTRA_GROUPS"
+for group in "${extra_groups[@]}"; do
+  [[ -z "$group" ]] && continue
+  if getent group "$group" >/dev/null && ! id -nG "$USER_NAME" | grep -qw "$group"; then
+    sudo usermod -aG "$group" "$USER_NAME"
+  fi
+done
+if [[ -x "$USER_SHELL" ]]; then
+  sudo chsh -s "$USER_SHELL" "$USER_NAME" || skip "shell change to $USER_SHELL"
+else
+  skip "shell $USER_SHELL (not installed)"
+fi
 
-protocols: files
-services: files
-ethers: files
-rpc: files
+if (( CONFIGURE_BOOT )); then
+  if [[ ! -d /sys/firmware/efi ]]; then
+    skip "systemd-boot (UEFI not detected)"
+  elif [[ ! -f "/boot/vmlinuz-$KERNEL" ]]; then
+    skip "systemd-boot (kernel $KERNEL not found)"
+  else
+    log "Configuring systemd-boot for $KERNEL"
+    sudo bootctl install 2>/dev/null || true
+    sudo install -d /boot/loader/entries
+    root_uuid="$(findmnt -no UUID / 2>/dev/null || true)"
+    {
+      printf 'title   Arch Linux (%s)\n' "$KERNEL"
+      printf 'linux   /vmlinuz-%s\n' "$KERNEL"
+      if installed intel-ucode; then printf 'initrd  /intel-ucode.img\n'; fi
+      if installed amd-ucode && ! installed intel-ucode; then printf 'initrd  /amd-ucode.img\n'; fi
+      printf 'initrd  /initramfs-%s.img\n' "$KERNEL"
+      if [[ -n "$root_uuid" ]]; then
+        printf 'options root=UUID=%s rw\n' "$root_uuid"
+      else
+        printf 'options rw\n'
+      fi
+    } | write_root "/boot/loader/entries/arch-$KERNEL.conf"
+    printf 'default arch-%s.conf\ntimeout 5\nconsole-mode keep\n' "$KERNEL" | write_root /boot/loader/loader.conf
+    ok "arch-$KERNEL.conf"
+  fi
+fi
 
-netgroup: files
-EOF
-
-# ============================================================
-# 11. Security Limits
-# ============================================================
-echo "[11/20] Configuring security limits..."
-
-mkdir -p /etc/security/limits.d
-cat > /etc/security/limits.d/10-gamemode.conf << EOF
-@gamemode - nice -10
-EOF
-
-# ============================================================
-# 12. Udev Rules
-# ============================================================
-echo "[12/20] Configuring udev rules..."
-
-mkdir -p /etc/udev/rules.d
-
-cat > /etc/udev/rules.d/99-power-profile.rules << EOF
-SUBSYSTEM=="power_supply", ATTR{type}=="Mains", RUN+="/usr/bin/systemd-run --no-block --collect --unit=power-profile /usr/local/bin/powerprofiles-set"
-SUBSYSTEM=="power_supply", ATTR{type}=="USB", RUN+="/usr/bin/systemd-run --no-block --collect --unit=power-profile /usr/local/bin/powerprofiles-set"
-EOF
-
-cat > /etc/udev/rules.d/99-wifi-powersave.rules << EOF
-SUBSYSTEM=="power_supply", ATTR{type}=="Mains", ATTR{online}=="0", RUN+="/usr/bin/systemd-run --no-block --collect --unit=wifi-powersave-on /usr/local/bin/wifi-powersave on"
-SUBSYSTEM=="power_supply", ATTR{type}=="Mains", ATTR{online}=="1", RUN+="/usr/bin/systemd-run --no-block --collect --unit=wifi-powersave-off /usr/local/bin/wifi-powersave off"
-EOF
-
-cat > /etc/udev/rules.d/framework16-qmk-hid.rules << EOF
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="32ac", ATTRS{idProduct}=="0012", MODE="0660", TAG+="uaccess"
-EOF
-
-# ============================================================
-# 13. Systemd Overrides
-# ============================================================
-echo "[13/20] Configuring systemd overrides..."
-
-# User service timeout
-mkdir -p /etc/systemd/system/user@.service.d
-cat > /etc/systemd/system/user@.service.d/no-block-boot.conf << EOF
-[Unit]
-DefaultDependencies=no
-EOF
-
-# Docker service
-mkdir -p /etc/systemd/system/docker.service.d
-cat > /etc/systemd/system/docker.service.d/no-block-boot.conf << EOF
-[Unit]
-DefaultDependencies=no
-EOF
-
-# Faster shutdown
-mkdir -p /etc/systemd/system.conf.d
-cat > /etc/systemd/system.conf.d/faster-shutdown.conf << EOF
-[Manager]
-DefaultTimeoutStopSec=5s
-EOF
-
-# System sleep scripts
-mkdir -p /etc/systemd/system-sleep
-
-cat > /etc/systemd/system-sleep/force-igpu << 'SCRIPT'
-#!/bin/bash
-case "$1" in
-  pre)
-    if [[ $2 == "hibernate" ]]; then
-      /usr/bin/supergfxctl -m Vfio
-      sleep 1
-    fi
-    ;;
-  post)
-    sleep 4
-    /usr/bin/supergfxctl -m Vfio
-    sleep 1
-    /usr/bin/supergfxctl -m Integrated
-    ;;
-esac
-SCRIPT
-chmod +x /etc/systemd/system-sleep/force-igpu
-
-cat > /etc/systemd/system-sleep/keyboard-backlight << 'SCRIPT'
-#!/bin/bash
-if [[ $1 == "pre" && $2 == "hibernate" ]]; then
-  device=""
-  for candidate in /sys/class/leds/*kbd_backlight*; do
-    if [[ -e "$candidate" ]]; then
-      device="$(basename "$candidate")"
+if (( ENABLE_SERVICES )); then
+  log "Enabling system services"
+  for unit in bluetooth cups iwd power-profiles-daemon systemd-networkd systemd-resolved systemd-timesyncd; do
+    enable_unit "$unit"
+  done
+  display_manager=""
+  for candidate in sddm gdm lightdm gretd lxdm; do
+    if sudo systemctl enable "$candidate" >/dev/null 2>&1; then
+      display_manager="$candidate"
+      ok "$candidate (display manager)"
       break
     fi
   done
-  if [[ -n "$device" ]]; then
-    brightnessctl -d "$device" set 0 >/dev/null 2>&1
+  if (( ENABLE_AUTOLOGIN )) && [[ -n "$display_manager" ]]; then
+    if [[ -z "$SESSION" ]]; then
+      for session_file in /usr/share/wayland-sessions/*.desktop /usr/share/xsessions/*.desktop; do
+        [[ -e "$session_file" ]] || continue
+        SESSION="${session_file##*/}"
+        SESSION="${SESSION%.desktop}"
+        break
+      done
+    fi
+    if [[ -z "$SESSION" ]]; then
+      skip "autologin (no session found)"
+    else
+      case "$display_manager" in
+        sddm)
+          sudo install -d /etc/sddm.conf.d
+          printf '[Autologin]\nUser=%s\nSession=%s\n' "$USER_NAME" "$SESSION" | write_root /etc/sddm.conf.d/autologin.conf
+          ok "autologin for $USER_NAME on $SESSION"
+          ;;
+        lightdm)
+          sudo install -d /etc/lightdm.conf.d
+          printf '[Seat:*]\nautologin-user=%s\nautologin-session=%s\n' "$USER_NAME" "$SESSION" | write_root /etc/lightdm.conf.d/autologin.conf
+          ok "autologin for $USER_NAME on $SESSION"
+          ;;
+        *)
+          skip "autologin for $display_manager (unsupported)"
+          ;;
+      esac
+    fi
+  fi
+  sudo systemctl --global enable xdg-user-dirs.service >/dev/null 2>&1 || true
+fi
+
+if (( ENABLE_FIREWALL )) && have ufw; then
+  log "Configuring ufw"
+  sudo ufw default deny incoming
+  sudo ufw default allow outgoing
+  sudo ufw enable
+fi
+
+if (( ENABLE_NVIDIA )); then
+  sudo install -d /etc/modprobe.d
+  printf 'options nvidia_drm modeset=1\n' | write_root /etc/modprobe.d/nvidia.conf
+  ok "NVIDIA modeset"
+fi
+if (( ENABLE_MAC_KEYBOARD )); then
+  sudo install -d /etc/modprobe.d
+  printf 'options hid_apple fnmode=2\n' | write_root /etc/modprobe.d/hid_apple.conf
+  ok "Apple keyboard function keys"
+fi
+if (( ENABLE_USB_AUTOSUSPEND )); then
+  sudo install -d /etc/modprobe.d
+  printf 'options usbcore autosuspend=-1\n' | write_root /etc/modprobe.d/disable-usb-autosuspend.conf
+  ok "USB autosuspend disabled"
+fi
+if (( ENABLE_WIREPLUMBER_SOFT_MIXER )); then
+  sudo install -d /etc/wireplumber/wireplumber.conf.d
+  printf '%s\n' \
+    'monitor.alsa.rules = [' \
+    '  {' \
+    '    matches = [ { device.name = "~alsa_card.*" } ]' \
+    '    actions = { update-props = { api.alsa.soft-mixer = true } }' \
+    '  }' \
+    ']' | write_root /etc/wireplumber/wireplumber.conf.d/alsa-soft-mixer.conf
+  ok "Wireplumber software mixer"
+fi
+if (( ENABLE_GPG_KEYSERVERS )); then
+  sudo install -d /etc/pacman.d/gnupg
+  printf 'keyserver hkps://keyserver.ubuntu.com\n' | write_root /etc/pacman.d/gnupg/dirmngr.conf
+  ok "GPG keyserver"
+fi
+if (( ENABLE_WALKER_HOOK )) && [[ -x /usr/local/bin/restart-walker ]]; then
+  sudo install -d /etc/pacman.d/hooks
+  printf '%s\n' \
+    '[Trigger]' \
+    'Type = Package' \
+    'Operation = Upgrade' \
+    'Target = walker' \
+    '' \
+    '[Action]' \
+    'Description = Restart Walker after package upgrade' \
+    'When = PostTransaction' \
+    'Exec = /usr/local/bin/restart-walker' | write_root /etc/pacman.d/hooks/walker-restart.hook
+  ok "walker pacman hook"
+fi
+
+if (( STOW_DOTFILES )); then
+  if have stow || sudo pacman -S --needed --noconfirm stow >/dev/null 2>&1; then
+    log "Stowing dotfiles from $DOTFILES_DIR"
+    as_user stow -d "$DOTFILES_DIR" -t "$USER_HOME" --restow . || skip "stow conflicts"
+  else
+    skip "stow"
   fi
 fi
-SCRIPT
-chmod +x /etc/systemd/system-sleep/keyboard-backlight
 
-cat > /etc/systemd/system-sleep/unmount-fuse << 'SCRIPT'
-#!/bin/bash
-if [[ $1 == "pre" ]]; then
-  while IFS=' ' read -r _ mountpoint fstype _; do
-    if [[ $fstype == fuse.gvfsd-fuse ]]; then
-      mountpoint=$(printf '%b' "$mountpoint")
-      fusermount3 -uz "$mountpoint" 2>/dev/null || fusermount -uz "$mountpoint" 2>/dev/null || true
-    fi
-  done < /proc/mounts
-fi
-if [[ $1 == "post" ]]; then
-  (sleep 2 && systemctl --user restart gvfs-daemon.service) &
-fi
-SCRIPT
-chmod +x /etc/systemd/system-sleep/unmount-fuse
-
-# ============================================================
-# 14. User Services
-# ============================================================
-echo "[14/20] Configuring user services..."
-
-mkdir -p /etc/systemd/user
-
-cat > /etc/systemd/user/pipewire-session-manager.service << EOF
-[Unit]
-Description=Multimedia Service Session Manager
-After=pipewire.service dbus.service
-BindsTo=pipewire.service
-Conflicts=pipewire-media-session.service
-
-[Service]
-LockPersonality=yes
-MemoryDenyWriteExecute=yes
-NoNewPrivileges=yes
-SystemCallArchitectures=native
-SystemCallFilter=@system-service mincore
-Type=simple
-ExecStart=/usr/bin/wireplumber
-Restart=on-failure
-Slice=session.slice
-Environment=GIO_USE_VFS=local
-
-[Install]
-WantedBy=pipewire.service
-Alias=pipewire-session-manager.service
-EOF
-
-# Enable user service targets
-mkdir -p /etc/systemd/user/graphical-session-pre.target.wants
-ln -sf /usr/lib/systemd/user/xdg-user-dirs.service /etc/systemd/user/graphical-session-pre.target.wants/
-
-mkdir -p /etc/systemd/user/sockets.target.wants
-ln -sf /usr/lib/systemd/user/gnome-keyring-daemon.socket /etc/systemd/user/sockets.target.wants/ 2>/dev/null || true
-ln -sf /usr/lib/systemd/user/pipewire.socket /etc/systemd/user/sockets.target.wants/
-ln -sf /usr/lib/systemd/user/pipewire-pulse.socket /etc/systemd/user/sockets.target.wants/
-
-# ============================================================
-# 15. UFW Configuration
-# ============================================================
-echo "[15/20] Configuring UFW..."
-
-ufw enable
-ufw default deny incoming
-ufw default allow outgoing
-
-# ============================================================
-# 16. Wireplumber Configuration
-# ============================================================
-echo "[16/20] Configuring Wireplumber..."
-
-mkdir -p /etc/wireplumber/wireplumber.conf.d
-
-cat > /etc/wireplumber/wireplumber.conf.d/alsa-soft-mixer.conf << EOF
-## Use software volume control for all ALSA devices.
-monitor.alsa.rules = [
-  {
-    matches = [
-      {
-        device.name = "~alsa_card.*"
-      }
-    ]
-    actions = {
-      update-props = {
-        api.alsa.soft-mixer = true
-      }
-    }
-  }
-]
-EOF
-
-# ============================================================
-# 17. GPG Configuration
-# ============================================================
-echo "[17/20] Configuring GPG..."
-
-mkdir -p /etc/pacman.d/gnupg
-
-cat > /etc/pacman.d/gnupg/dirmngr.conf << EOF
-keyserver hkps://keyserver.ubuntu.com
-keyserver hkps://pgp.surfnet.nl
-keyserver hkps://keys.mailvelope.com
-keyserver hkps://keyring.debian.org
-keyserver hkps://pgp.mit.edu
-
-connect-quick-timeout 4
-EOF
-
-# ============================================================
-# 18. Pacman Hook for Walker
-# ============================================================
-echo "[18/20] Configuring pacman hooks..."
-
-mkdir -p /etc/pacman.d/hooks
-
-cat > /etc/pacman.d/hooks/walker-restart.hook << EOF
-[Trigger]
-Type = Package
-Operation = Upgrade
-Target = walker
-Target = walker-debug
-Target = elephant*
-
-[Action]
-Description = Restarting Walker services after system update
-When = PostTransaction
-Exec = /usr/local/bin/restart-walker
-EOF
-
-# ============================================================
-# 19. Create User and Home Directories
-# ============================================================
-echo "[19/20] Setting up user..."
-
-# Create user if not exists
-if ! id -u "$USER_NAME" &>/dev/null; then
-  useradd -m -G wheel,audio,video,network,storage,power,libvirt,docker -s /usr/bin/fish "$USER_NAME"
-  echo "$USER_NAME ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/$USER_NAME
+if [[ -n "$THEME" && -x "$USER_HOME/.local/bin/theme-set" ]]; then
+  log "Applying theme $THEME"
+  as_user "$USER_HOME/.local/bin/theme-set" "$THEME" || skip "theme $THEME"
 fi
 
-# Create home directories
-mkdir -p /home/$USER_NAME/{Pictures/{Screenshots,Wallpapers},Documents,Downloads,Music,Videos,.config,.local/bin,.ssh}
-chown -R $USER_NAME:$USER_NAME /home/$USER_NAME
-
-# Set default shell
-chsh -s /usr/bin/fish $USER_NAME 2>/dev/null || true
-
-# ============================================================
-# 20. Stow Dotfiles and Final Setup
-# ============================================================
-echo "[20/20] Setting up dotfiles..."
-
-cd /home/$USER_NAME/dotfiles
-
-# Install prerequisites
-pacman -S --needed --noconfirm git stow
-
-# Stow dotfiles
-stow -d /home/$USER_NAME/dotfiles -t /home/$USER_NAME --restow .
-
-# Setup SSH
-if [[ -f /home/$USER_NAME/dotfiles/gitssh.sh ]]; then
-  su - $USER_NAME -c "/home/$USER_NAME/dotfiles/gitssh.sh" 2>/dev/null || true
+if (( ENABLE_SSH_SETUP )) && [[ -f "$DOTFILES_DIR/gitssh.sh" ]]; then
+  log "Configuring SSH signing"
+  as_user bash "$DOTFILES_DIR/gitssh.sh" || skip "SSH setup"
 fi
 
-# Initialize theme system
-mkdir -p /home/$USER_NAME/.config/themes/current
-if [[ -d /home/$USER_NAME/.config/themes/blackwall ]]; then
-  cp -r /home/$USER_NAME/.config/themes/blackwall/* /home/$USER_NAME/.config/themes/current/
-  echo "blackwall" > /home/$USER_NAME/.config/themes/current/theme.name
-fi
-
-# Set permissions
-chown -R $USER_NAME:$USER_NAME /home/$USER_NAME/.config
-chown -R $USER_NAME:$USER_NAME /home/$USER_NAME/.local
-
-# Enable user services
-su - $USER_NAME -c "systemctl --user enable wireplumber.service"
-su - $USER_NAME -c "systemctl --user enable xdg-user-dirs.service"
-
-echo ""
-echo "=== Setup Complete! ==="
-echo "Reboot to apply changes: reboot"
-echo ""
-echo "After reboot:"
-echo "  1. Login as $USER_NAME"
-echo "  2. Run: cd ~/dotfiles && ./install.sh"
-echo "  3. Set wallpaper: theme-bg-set ~/Pictures/Wallpapers/your-wallpaper.png"
-echo "  4. Apply theme: theme-set blackwall"
+printf '\n==> Setup complete for %s on %s\n' "$USER_NAME" "$HOST_NAME"
+printf 'Dotfiles: %s\n' "$DOTFILES_DIR"
+printf 'Reboot with: reboot\n'
+printf 'Optional: install a theme and run theme-set <name>\n'
