@@ -1,15 +1,10 @@
 coolercontrol
 endcord
 nchat
-omarchist-bin
-openclaw
-paru
-paru-debug
 snappy-switcher
 spicetify-bin
 spotatui
 tuiweather
 vesktop
 vicinae
-whatsapp-linux-desktop-bin
 zen-browser-bin
